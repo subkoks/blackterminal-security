@@ -1,28 +1,51 @@
-name: auto-merge
+name: merge approved PR head
 
-# Enables GitHub auto-merge on same-repo PRs so they merge automatically once all
-# required status checks pass (branch protection still gates — nothing merges on red).
-# Safe by design: this workflow never checks out PR code (it only calls the API), and
-# it skips PRs from external forks, so untrusted code never runs with the write token.
+# After required checks pass, add the automerge-approved label as the repository
+# owner. The PR body must contain an exact line with the current full head SHA:
+# Automerge-approved-head: <full SHA>
+# A failed attempt leaves no merge queued. Reapply the label for a new attempt.
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [labeled]
 
 permissions:
   contents: write
-  pull-requests: write
+  pull-requests: read
 
 jobs:
-  auto-merge:
+  merge-approved-head:
     runs-on: ubuntu-latest
-    # Only same-repo branches (owner/collaborator PRs + Dependabot); external forks are skipped.
     if: >-
+      github.actor == github.repository_owner &&
+      github.event.label.name == 'automerge-approved' &&
+      github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
-      - name: Enable auto-merge
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Merge the approved head
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          pr=$(gh api "$endpoint")
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$PR_HEAD_SHA" '
+            .state == "open" and .draft == false and
+            .base.ref == "main" and .head.repo.full_name == $repo and .head.sha == $sha and
+            any(.labels[]; .name == "automerge-approved") and
+            ((.body // "") | gsub("\r\n"; "\n") | split("\n") |
+             index("Automerge-approved-head: " + $sha) != null)
+          ' <<< "$pr" > /dev/null; then
+            echo "The pull request no longer matches the exact-head approval." >&2
+            exit 1
+          fi
+
+          merged=$(gh api --method PUT "$endpoint/merge" \
+            -f sha="$PR_HEAD_SHA" -f merge_method=squash --jq '.merged')
+          if [[ "$merged" != true ]]; then
+            echo "GitHub did not merge the approved head." >&2
+            exit 1
+          fi
